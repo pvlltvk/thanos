@@ -1214,7 +1214,7 @@ func (rc *receiveConfig) registerFlag(cmd extkingpin.FlagClause) {
 	rc.tsdbBlockReloadInterval = extkingpin.ModelDuration(cmd.Flag("tsdb.block-reload-interval",
 		"Interval at which to check for new or removed blocks in storage. This includes head-chunk memory-mapping.",
 	).Default("1m").Hidden())
-	cmd.Flag("receive.ha-dedup.replica-label", "[EXPERIMENTAL] Label name identifying HA Prometheus replicas that write identical series. If set, routers hash series ignoring this label and ingestors keep samples of only one replica per series and strip the label. Must be set to the same value on routers and ingestors. Empty disables HA deduplication.").
+	cmd.Flag("receive.ha-dedup.replica-label", "[EXPERIMENTAL] Label name identifying HA Prometheus replicas that write identical series. If set, routers hash series ignoring this label and ingestors keep samples of only one replica per series and strip the label. Must be set to the same value on routers and ingestors and must not start with __. Empty disables HA deduplication.").
 		Default("").StringVar(&rc.haDedupReplicaLabel)
 	cmd.Flag("receive.ha-dedup.failover-intervals", "[EXPERIMENTAL] Number of the series' learned sample intervals without samples from the owning replica after which another replica takes the series over. Must be greater than 1.").
 		Default("1.5").Float64Var(&rc.haDedupFailoverIntervals)
@@ -1223,7 +1223,7 @@ func (rc *receiveConfig) registerFlag(cmd extkingpin.FlagClause) {
 	rc.haDedupDefaultFailoverTimeout = extkingpin.ModelDuration(cmd.Flag("receive.ha-dedup.default-failover-timeout", "[EXPERIMENTAL] HA failover timeout used until the sample interval of a series has been learned.").Default("60s"))
 	cmd.Flag("receive.ha-dedup.max-replicas-per-tenant", "[EXPERIMENTAL] Maximum number of distinct replica label values tracked per tenant. Series of further replicas are written without deduplication.").
 		Default("1024").IntVar(&rc.haDedupMaxReplicasPerTenant)
-	rc.haDedupStateTTL = extkingpin.ModelDuration(cmd.Flag("receive.ha-dedup.state-ttl", "[EXPERIMENTAL] How long HA dedup state of a series is kept after its newest sample, relative to the newest sample of the tenant. 0s means max-failover-timeout + 10m.").Default("0s"))
+	rc.haDedupStateTTL = extkingpin.ModelDuration(cmd.Flag("receive.ha-dedup.state-ttl", "[EXPERIMENTAL] How long HA dedup state of a series is kept once its newest sample is older than the current time, and how long unused replica label values are kept. Must not be less than max-failover-timeout. 0s means max-failover-timeout + 10m.").Default("0s"))
 }
 
 // determineMode returns the ReceiverMode that this receiver is configured to run in.
