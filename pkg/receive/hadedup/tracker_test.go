@@ -1424,6 +1424,9 @@ func TestTrackerGC(t *testing.T) {
 	require.False(t, acceptOnly(tr, 2, b, ts-(4*time.Minute).Milliseconds()))
 	require.True(t, acceptOnly(tr, 3, a, ts))
 
+	// Series 1 arrived since the last pass, so it is only removed by the next one.
+	require.Equal(t, 0, tr.GC())
+	require.Equal(t, 3.0, promtest.ToFloat64(tr.metrics.trackedSeries))
 	require.Equal(t, 1, tr.GC())
 	require.Equal(t, 2.0, promtest.ToFloat64(tr.metrics.trackedSeries))
 	require.Equal(t, 1.0, promtest.ToFloat64(tr.metrics.gcRemoved))
@@ -1438,6 +1441,73 @@ func TestTrackerGC(t *testing.T) {
 	now = now.Add(time.Minute + time.Millisecond)
 	require.Equal(t, 1, tr.GC())
 	require.Equal(t, 2.0, promtest.ToFloat64(tr.metrics.trackedSeries))
+	require.Zero(t, promtest.ToFloat64(tr.metrics.seriesWithStandby))
+}
+
+func TestTrackerGCKeepsStateOfCatchingUpSeries(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig()
+	now := time.UnixMilli(testNow)
+	tr := newTestTracker(cfg, &now)
+	a, _ := tr.Replica("a")
+	b, _ := tr.Replica("b")
+
+	// Both replicas replay samples that are older than the state TTL, as after an outage of Receive.
+	ts := testNow - time.Hour.Milliseconds()
+	step := (15 * time.Second).Milliseconds()
+
+	accept, change := tr.Accept(1, a, ts, tr.Horizon(), false)
+	require.True(t, accept)
+	require.Equal(t, Elected, change)
+	for i := 0; i < 5; i++ {
+		ts += step
+		now = now.Add(time.Minute)
+		require.Equal(t, 0, tr.GC())
+
+		accept, change = tr.Accept(1, b, ts, tr.Horizon(), false)
+		require.False(t, accept, "round %d", i)
+		require.Equal(t, NoChange, change, "round %d", i)
+		accept, change = tr.Accept(1, a, ts, tr.Horizon(), false)
+		require.True(t, accept, "round %d", i)
+		require.Equal(t, NoChange, change, "round %d", i)
+		require.True(t, tr.IsOwner(1, a))
+		st := trackedState(tr, 1)
+		require.NotZero(t, st.interval(), "the learned interval survives")
+	}
+	require.Equal(t, 1.0, promtest.ToFloat64(tr.metrics.trackedSeries))
+	require.Equal(t, 1.0, promtest.ToFloat64(tr.metrics.seriesWithStandby))
+	require.Zero(t, promtest.ToFloat64(tr.metrics.gcRemoved))
+}
+
+func TestTrackerGCRemovesIdleSeriesAfterTouchedPass(t *testing.T) {
+	t.Parallel()
+
+	now := time.UnixMilli(testNow)
+	tr := newTestTracker(testConfig(), &now)
+	a, _ := tr.Replica("a")
+	b, _ := tr.Replica("b")
+	old := testNow - time.Hour.Milliseconds()
+
+	require.True(t, acceptOnly(tr, 1, a, old))
+	require.False(t, acceptOnly(tr, 1, b, old))
+	require.True(t, tr.Init(2, a, old, tr.Horizon(), false))
+	require.True(t, acceptOnly(tr, 3, a, testNow))
+	require.Equal(t, 3.0, promtest.ToFloat64(tr.metrics.trackedSeries))
+
+	// The arrival in the last pass keeps old series for one more pass.
+	require.Equal(t, 0, tr.GC())
+	require.Zero(t, trackedState(tr, 1).intervalMs&touchedFlag)
+	require.Equal(t, 3.0, promtest.ToFloat64(tr.metrics.trackedSeries))
+
+	now = now.Add(time.Minute)
+	require.True(t, acceptOnly(tr, 3, a, testNow+1000))
+	require.Equal(t, 2, tr.GC())
+	require.False(t, tr.Tracked(1))
+	require.False(t, tr.Tracked(2))
+	require.True(t, tr.Tracked(3))
+	require.Equal(t, 1.0, promtest.ToFloat64(tr.metrics.trackedSeries))
+	require.Equal(t, 2.0, promtest.ToFloat64(tr.metrics.gcRemoved))
 	require.Zero(t, promtest.ToFloat64(tr.metrics.seriesWithStandby))
 }
 
@@ -1655,10 +1725,10 @@ func TestLearnInterval(t *testing.T) {
 	require.Equal(t, uint32(10000), learnInterval(10000, 0))
 	require.Equal(t, uint32(10000), learnInterval(10000, -5))
 
-	// The top three bits are reserved for handoverFlag, staleFlag and candStaleFlag.
+	// The top four bits are reserved for handoverFlag, staleFlag, candStaleFlag and touchedFlag.
 	require.Equal(t, uint32(10000), learnInterval(10000, maxIntervalMs+1))
 	require.Equal(t, uint32(maxIntervalMs), learnInterval(maxIntervalMs-1, maxIntervalMs))
-	require.Zero(t, learnInterval(maxIntervalMs/2+1, maxIntervalMs)&(handoverFlag|staleFlag|candStaleFlag))
+	require.Zero(t, learnInterval(maxIntervalMs/2+1, maxIntervalMs)&(handoverFlag|staleFlag|candStaleFlag|touchedFlag))
 }
 
 func TestTrackerConcurrent(t *testing.T) {
@@ -1838,4 +1908,332 @@ func BenchmarkTrackerAcceptParallel(b *testing.B) {
 			i++
 		}
 	})
+}
+
+func replayStep(t *testing.T, tr *Tracker, now *time.Time, ref storage.SeriesRef, replica uint16, ts int64) (bool, Change) {
+	t.Helper()
+	*now = now.Add(time.Minute)
+	tr.GC()
+	return tr.Accept(ref, replica, ts, tr.Horizon(), false)
+}
+
+func TestTrackerGCKeepsFailoverAndTakeoverWhileCatchingUp(t *testing.T) {
+	t.Parallel()
+
+	now := time.UnixMilli(testNow)
+	tr := newTestTracker(testConfig(), &now)
+	a, _ := tr.Replica("a")
+	b, _ := tr.Replica("b")
+	ts := testNow - time.Hour.Milliseconds()
+	step := (15 * time.Second).Milliseconds()
+
+	accept, change := tr.Accept(1, a, ts, tr.Horizon(), false)
+	require.True(t, accept)
+	require.Equal(t, Elected, change)
+	for range 3 {
+		ts += step
+		accept, change = replayStep(t, tr, &now, 1, a, ts)
+		require.True(t, accept)
+		require.Equal(t, NoChange, change)
+		accept, change = replayStep(t, tr, &now, 1, b, ts)
+		require.False(t, accept)
+		require.Equal(t, NoChange, change)
+	}
+
+	// The queue of a stalls while the one of b keeps replaying: b takes the series over exactly once.
+	var failovers int
+	for range 6 {
+		ts += step
+		accept, change = replayStep(t, tr, &now, 1, b, ts)
+		if change == Failover {
+			failovers++
+		} else {
+			require.Equal(t, NoChange, change)
+		}
+		require.True(t, tr.IsOwner(1, b) || !accept)
+	}
+	require.Equal(t, 1, failovers)
+	require.True(t, tr.IsOwner(1, b))
+	require.Equal(t, 1.0, promtest.ToFloat64(tr.metrics.seriesWithStandby))
+
+	// a resumes with the preferred replica's samples and takes the series back once, still before b's newest sample.
+	accept, change = replayStep(t, tr, &now, 1, a, ts+step)
+	require.True(t, accept)
+	require.Equal(t, Takeover, change)
+	require.True(t, tr.IsOwner(1, a))
+	for range 3 {
+		ts += step
+		accept, change = replayStep(t, tr, &now, 1, a, ts+step)
+		require.True(t, accept)
+		require.Equal(t, NoChange, change)
+		accept, change = replayStep(t, tr, &now, 1, b, ts)
+		require.False(t, accept)
+		require.Equal(t, NoChange, change)
+	}
+	require.True(t, tr.IsOwner(1, a))
+	require.Equal(t, 1.0, promtest.ToFloat64(tr.metrics.trackedSeries))
+	require.Zero(t, promtest.ToFloat64(tr.metrics.gcRemoved))
+	st := trackedState(tr, 1)
+	require.NotZero(t, st.interval())
+}
+
+func TestTrackerGCKeepsHandoverWhileCatchingUp(t *testing.T) {
+	t.Parallel()
+
+	now := time.UnixMilli(testNow)
+	tr := newTestTracker(testConfig(), &now)
+	a, _ := tr.Replica("a")
+	b, _ := tr.Replica("b")
+	ts := testNow - time.Hour.Milliseconds()
+	step := (15 * time.Second).Milliseconds()
+
+	require.True(t, acceptOnly(tr, 1, a, ts))
+	require.False(t, acceptOnly(tr, 1, b, ts+1000))
+	ts += step
+	require.True(t, acceptOnly(tr, 1, a, ts))
+	require.False(t, acceptOnly(tr, 1, b, ts+1000))
+
+	// The series vanishes on a only, b replays on.
+	now = now.Add(time.Minute)
+	tr.GC()
+	accept, change := tr.Accept(1, a, ts+step, tr.Horizon(), true)
+	require.False(t, accept)
+	require.Equal(t, Handover, change)
+	require.True(t, tr.IsOwner(1, b))
+
+	for range 4 {
+		now = now.Add(time.Minute)
+		require.Zero(t, tr.GC())
+		st := trackedState(tr, 1)
+		require.NotZero(t, st.intervalMs&handoverFlag, "the handover floor survives GC")
+		require.NotZero(t, st.intervalMs&candStaleFlag)
+		require.Zero(t, st.intervalMs&touchedFlag)
+		require.Equal(t, 1.0, promtest.ToFloat64(tr.metrics.trackedSeries))
+		accept, change = tr.Accept(1, a, ts+step, tr.Horizon(), true)
+		require.False(t, accept)
+		require.Equal(t, NoChange, change)
+	}
+	// Samples of b up to the floor are dropped, later ones are appended and end the handover.
+	accept, _ = replayStep(t, tr, &now, 1, b, ts)
+	require.False(t, accept)
+	accept, change = replayStep(t, tr, &now, 1, b, ts+10*step)
+	require.True(t, accept)
+	require.Equal(t, NoChange, change)
+	require.Zero(t, trackedState(tr, 1).intervalMs&handoverFlag)
+	require.Zero(t, promtest.ToFloat64(tr.metrics.gcRemoved))
+}
+
+func TestTrackerGCRemovesSeriesTouchedOnceAfterExactlyTwoPasses(t *testing.T) {
+	t.Parallel()
+
+	now := time.UnixMilli(testNow)
+	tr := newTestTracker(testConfig(), &now)
+	a, _ := tr.Replica("a")
+	old := testNow - 2*time.Hour.Milliseconds()
+
+	require.True(t, acceptOnly(tr, 1, a, old))
+	require.True(t, tr.Init(2, a, old, tr.Horizon(), false))
+	require.NotZero(t, trackedState(tr, 1).intervalMs&touchedFlag)
+	require.NotZero(t, trackedState(tr, 2).intervalMs&touchedFlag)
+
+	require.Zero(t, tr.GC())
+	require.Zero(t, trackedState(tr, 1).intervalMs&touchedFlag)
+	require.Zero(t, trackedState(tr, 2).intervalMs&touchedFlag)
+	require.True(t, tr.Tracked(1))
+	require.Equal(t, 2, tr.GC())
+	require.False(t, tr.Tracked(1))
+	require.False(t, tr.Tracked(2))
+	require.Zero(t, promtest.ToFloat64(tr.metrics.trackedSeries))
+	require.Equal(t, 2.0, promtest.ToFloat64(tr.metrics.gcRemoved))
+}
+
+func TestTrackerGCRemovesSeriesWithIntervalAboveTTLBetweenSamples(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig()
+	cfg.StateTTL = 10 * time.Minute
+	now := time.UnixMilli(testNow)
+	tr := newTestTracker(cfg, &now)
+	a, _ := tr.Replica("a")
+	ts := func() int64 { return now.UnixMilli() }
+
+	accept, change := tr.Accept(1, a, ts(), tr.Horizon(), false)
+	require.True(t, accept)
+	require.Equal(t, Elected, change)
+
+	// Samples one pass longer than the TTL apart: the state is gone when the next one arrives.
+	for range 3 {
+		for range 12 {
+			now = now.Add(time.Minute)
+			tr.GC()
+		}
+		require.False(t, tr.Tracked(1))
+		accept, change = tr.Accept(1, a, ts(), tr.Horizon(), false)
+		require.True(t, accept)
+		require.Equal(t, Elected, change)
+	}
+	require.Equal(t, 1.0, promtest.ToFloat64(tr.metrics.trackedSeries))
+	require.Equal(t, 3.0, promtest.ToFloat64(tr.metrics.gcRemoved))
+}
+
+func TestTrackerGCRemovesTouchedFutureState(t *testing.T) {
+	t.Parallel()
+
+	now := time.UnixMilli(testNow)
+	tr := newTestTracker(testConfig(), &now)
+	a, _ := tr.Replica("a")
+
+	require.True(t, acceptOnly(tr, 1, a, testNow+tr.maxTimeoutMs))
+	now = now.Add(-24 * time.Hour)
+	require.NotZero(t, trackedState(tr, 1).intervalMs&touchedFlag)
+	require.Equal(t, 1, tr.GC())
+	require.False(t, tr.Tracked(1))
+}
+
+func TestTrackerGCFreesReplicaOfCatchingUpSeriesOnlyAfterTheSeriesIsRemoved(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig()
+	cfg.MaxReplicas = 2
+	cfg.StateTTL = 5 * time.Minute
+	now := time.UnixMilli(testNow)
+	tr := newTestTracker(cfg, &now)
+	a, _ := tr.Replica("a")
+	b, _ := tr.Replica("b")
+	old := testNow - time.Hour.Milliseconds()
+
+	require.True(t, acceptOnly(tr, 1, a, old))
+	require.True(t, acceptOnly(tr, 2, b, testNow))
+	for range 3 {
+		now = now.Add(time.Minute)
+		require.True(t, acceptOnly(tr, 2, b, now.UnixMilli()))
+		require.True(t, acceptOnly(tr, 1, a, old))
+		tr.GC()
+	}
+	_, ok := tr.Replica("c")
+	require.False(t, ok, "a still owns a series that arrives")
+
+	// Series 1 stops arriving: it is removed by the first pass, a is freed once it was unseen for a TTL.
+	for range 3 {
+		now = now.Add(time.Minute)
+		require.True(t, acceptOnly(tr, 2, b, now.UnixMilli()))
+		tr.GC()
+	}
+	require.False(t, tr.Tracked(1))
+	now = now.Add(time.Minute)
+	require.True(t, acceptOnly(tr, 2, b, now.UnixMilli()))
+	tr.GC()
+	require.Equal(t, 1.0, promtest.ToFloat64(tr.metrics.replicas))
+	_, ok = tr.Replica("c")
+	require.True(t, ok)
+}
+
+func TestTrackerGCKeepsOtherFlagsAndIntervalOfTouchedSeries(t *testing.T) {
+	t.Parallel()
+
+	now := time.UnixMilli(testNow)
+	tr := newTestTracker(testConfig(), &now)
+	a, _ := tr.Replica("a")
+	b, _ := tr.Replica("b")
+
+	require.True(t, acceptOnly(tr, 1, a, testNow-30000))
+	require.True(t, acceptOnly(tr, 1, a, testNow-15000))
+	require.False(t, acceptOnly(tr, 1, b, testNow-14000))
+	accept, change := tr.Accept(1, a, testNow, tr.Horizon(), true)
+	require.False(t, accept)
+	require.Equal(t, Handover, change)
+	// Series 2 ends stale on its owner.
+	accept, _ = tr.Accept(2, a, testNow, tr.Horizon(), true)
+	require.True(t, accept)
+
+	before := map[storage.SeriesRef]seriesState{1: trackedState(tr, 1), 2: trackedState(tr, 2)}
+	require.Zero(t, tr.GC())
+	for ref, was := range before {
+		require.NotZero(t, was.intervalMs&touchedFlag)
+		after := trackedState(tr, ref)
+		require.Equal(t, was.intervalMs&^touchedFlag, after.intervalMs)
+		was.intervalMs = after.intervalMs
+		require.Equal(t, was, after)
+	}
+	require.NotZero(t, trackedState(tr, 1).intervalMs&(handoverFlag|candStaleFlag))
+	require.NotZero(t, trackedState(tr, 2).intervalMs&staleFlag)
+	st := trackedState(tr, 1)
+	require.Equal(t, uint32(15000), st.interval())
+}
+
+func TestTrackerIntervalAtFlagBoundary(t *testing.T) {
+	t.Parallel()
+
+	now := time.UnixMilli(testNow)
+	tr := newTestTracker(testConfig(), &now)
+	a, _ := tr.Replica("a")
+
+	require.True(t, acceptOnly(tr, 1, a, testNow))
+	now = now.Add(time.Duration(maxIntervalMs) * time.Millisecond)
+	require.True(t, acceptOnly(tr, 1, a, testNow+maxIntervalMs))
+	st := trackedState(tr, 1)
+	require.Equal(t, uint32(maxIntervalMs), st.interval())
+	require.Equal(t, uint32(maxIntervalMs)|touchedFlag, st.intervalMs)
+	require.Zero(t, st.intervalMs&(handoverFlag|staleFlag|candStaleFlag))
+
+	// A larger delta is not learned and doesn't spill into the flags.
+	now = now.Add(time.Duration(maxIntervalMs+1) * time.Millisecond)
+	require.True(t, acceptOnly(tr, 1, a, testNow+2*maxIntervalMs+1))
+	st = trackedState(tr, 1)
+	require.Equal(t, uint32(maxIntervalMs), st.interval())
+	require.Equal(t, uint32(maxIntervalMs)|touchedFlag, st.intervalMs)
+
+	require.Zero(t, tr.GC())
+	require.Equal(t, uint32(maxIntervalMs), trackedState(tr, 1).intervalMs)
+	st = trackedState(tr, 1)
+	require.Equal(t, tr.maxTimeoutMs, tr.timeout(st.interval()))
+	require.Equal(t, uint32(maxIntervalMs), learnInterval(maxIntervalMs, maxIntervalMs+1))
+	require.Equal(t, uint32(maxIntervalMs), learnInterval(maxIntervalMs, math.MaxInt64))
+}
+
+func TestTrackerConcurrentAcceptAndGCKeepsMetricsConsistent(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig()
+	cfg.StateTTL = 15 * time.Minute
+	tr := NewTracker(log.NewNopLogger(), cfg, prometheus.NewRegistry())
+	old := time.Now().UnixMilli() - time.Hour.Milliseconds()
+
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Go(func() {
+			r, ok := tr.Replica(fmt.Sprintf("replica-%d", w%2))
+			require.True(t, ok)
+			for i := range 2000 {
+				tr.Accept(storage.SeriesRef(i%200+1), r, old+int64(i/200)*15000, tr.Horizon(), false)
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 50 {
+			tr.GC()
+		}
+	})
+	wg.Wait()
+
+	count := func() (tracked, standby int) {
+		for i := range tr.stripes {
+			for _, st := range tr.stripes[i].series {
+				tracked++
+				if st.cand != noReplica && st.intervalMs&candStaleFlag == 0 {
+					standby++
+				}
+			}
+		}
+		return tracked, standby
+	}
+	tracked, _ := count()
+	require.Equal(t, float64(tracked), promtest.ToFloat64(tr.metrics.trackedSeries))
+
+	require.Equal(t, tracked, tr.GC()+tr.GC())
+	tracked, standby := count()
+	require.Zero(t, tracked)
+	require.Zero(t, standby)
+	require.Zero(t, promtest.ToFloat64(tr.metrics.trackedSeries))
+	require.Zero(t, promtest.ToFloat64(tr.metrics.seriesWithStandby))
 }

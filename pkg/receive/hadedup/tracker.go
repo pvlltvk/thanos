@@ -30,14 +30,17 @@ const (
 	noTs       = math.MinInt64
 
 	// handoverFlag is set in seriesState.intervalMs while ownerLastTs holds the stale handover floor. Learned
-	// intervals are capped below the three flags (about 6.2 days).
+	// intervals are capped below the four flags (about 3.1 days).
 	handoverFlag = 1 << 31
 	// staleFlag marks an owner whose newest accepted sample is stale, so takeover cannot retain it as standby.
 	staleFlag = 1 << 30
 	// candStaleFlag marks a cand that ended the series with a stale marker, so that it is no standby until it sends a
 	// newer sample.
 	candStaleFlag = 1 << 29
-	maxIntervalMs = candStaleFlag - 1
+	// touchedFlag is set whenever a sample or a request touches the series, and cleared by GC, which keeps series that
+	// arrived since its previous pass whatever the age of their samples.
+	touchedFlag   = 1 << 28
+	maxIntervalMs = touchedFlag - 1
 
 	// MaxReplicasLimit is the maximum allowed value of Config.MaxReplicas. Every new replica value copies the list of
 	// values, so filling the table takes quadratic time and allocations, which a single request of distinct values
@@ -107,8 +110,8 @@ type seriesState struct {
 	// candLastTs is the timestamp of the newest sample seen from cand, noTs if cand is noReplica. While candStaleFlag
 	// is set, it is the timestamp at which cand ended the series.
 	candLastTs int64
-	// intervalMs is the learned sample interval of the owner, 0 if unknown, possibly with handoverFlag, staleFlag or
-	// candStaleFlag set.
+	// intervalMs is the learned sample interval of the owner, 0 if unknown, possibly with handoverFlag, staleFlag,
+	// candStaleFlag or touchedFlag set.
 	intervalMs uint32
 	owner      uint16
 	// cand is the non-owner replica with the newest samples, noReplica if none. While candStaleFlag is set, cand
@@ -117,7 +120,7 @@ type seriesState struct {
 }
 
 func (s *seriesState) interval() uint32 {
-	return s.intervalMs &^ (handoverFlag | staleFlag | candStaleFlag)
+	return s.intervalMs &^ (handoverFlag | staleFlag | candStaleFlag | touchedFlag)
 }
 
 type stripe struct {
@@ -407,6 +410,7 @@ func (t *Tracker) Accept(ref storage.SeriesRef, replica uint16, ts int64, h Hori
 	s.mtx.Lock()
 	st, exists := s.series[ref]
 	accept, change = t.decide(&st, exists, replica, ts, h, stale)
+	st.intervalMs |= touchedFlag
 	if s.series == nil {
 		s.series = map[storage.SeriesRef]seriesState{}
 	}
@@ -445,7 +449,9 @@ func (t *Tracker) Init(ref storage.SeriesRef, replica uint16, ts int64, h Horizo
 		if s.series == nil {
 			s.series = map[storage.SeriesRef]seriesState{}
 		}
-		s.series[ref] = newOwnerState(replica, ts, 0, h, stale)
+		st := newOwnerState(replica, ts, 0, h, stale)
+		st.intervalMs |= touchedFlag
+		s.series[ref] = st
 	}
 	s.mtx.Unlock()
 
@@ -666,11 +672,14 @@ func learnOwnerInterval(cur uint32, lastTs, ts, otherLastTs int64) uint32 {
 	return interval
 }
 
-// GC removes the state of series whose newest sample is older than the state TTL, as well as standby replicas whose
-// newest sample is, and frees replica values that were not used for longer than the state TTL and are not referenced
-// by any series. Unlike failover decisions, GC is based on the current time. It also removes state with timestamps
-// further in the future than any decision can store, which is left over from before a backward step of the clock. It
-// returns the number of removed series.
+// GC removes the state of series whose newest sample is older than the state TTL and that no sample touched since the
+// previous pass, as well as standby replicas whose newest sample is older than the state TTL, and frees replica values
+// that were not used for longer than the state TTL and are not referenced by any series. Unlike failover decisions, GC
+// is based on the current time, but series that keep arriving are kept even if their samples are older than the state
+// TTL, as when replicas replay samples after an outage of Receive: removing their state would elect the owner again
+// with every pass. Such series keep their standby too. GC also removes state with timestamps further in the future
+// than any decision can store, which is left over from before a backward step of the clock. It returns the number of
+// removed series.
 func (t *Tracker) GC() int {
 	start := time.Now()
 	defer func() { t.metrics.gcDuration.Set(time.Since(start).Seconds()) }()
@@ -688,14 +697,20 @@ func (t *Tracker) GC() int {
 		s := &t.stripes[i]
 		s.mtx.Lock()
 		for ref, st := range s.series {
-			if newest := max(st.ownerLastTs, st.candLastTs); newest < cutoff || newest > futureCutoff {
+			newest := max(st.ownerLastTs, st.candLastTs)
+			touched := st.intervalMs&touchedFlag != 0
+			if (newest < cutoff && !touched) || newest > futureCutoff {
 				delete(s.series, ref)
 				removed++
 				continue
 			}
-			if st.cand != noReplica && st.candLastTs < cutoff {
+			if st.cand != noReplica && st.candLastTs < cutoff && newest >= cutoff {
 				st.cand, st.candLastTs = noReplica, noTs
 				st.intervalMs &^= candStaleFlag
+				s.series[ref] = st
+			}
+			if touched {
+				st.intervalMs &^= touchedFlag
 				s.series[ref] = st
 			}
 			markReferenced(referenced, st.owner)
