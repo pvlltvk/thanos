@@ -719,6 +719,7 @@ func TestWriterHADedupFailedWrites(t *testing.T) {
 				{
 					series:     malformedHistogram("prometheus-1", base+90000),
 					concurrent: floats("prometheus-0", prompb.Sample{Value: 1, Timestamp: base + 15000}),
+					err:        true,
 				},
 				{series: floats("prometheus-0", prompb.Sample{Value: 1, Timestamp: base + 30000})},
 			},
@@ -762,7 +763,7 @@ func TestWriterHADedupFailedWrites(t *testing.T) {
 			name: "rejected failover histogram",
 			writes: []failedWrite{
 				{series: floats("prometheus-0", prompb.Sample{Value: 1, Timestamp: base})},
-				{series: malformedHistogram("prometheus-1", base+90000)},
+				{series: malformedHistogram("prometheus-1", base+90000), err: true},
 				{series: floats("prometheus-0", prompb.Sample{Value: 1, Timestamp: base + 30000})},
 			},
 			expected: []int64{base, base + 30000},
@@ -770,7 +771,7 @@ func TestWriterHADedupFailedWrites(t *testing.T) {
 		{
 			name: "rejected histogram of a new series",
 			writes: []failedWrite{
-				{series: malformedHistogram("prometheus-1", base)},
+				{series: malformedHistogram("prometheus-1", base), err: true},
 				{series: floats("prometheus-0", prompb.Sample{Value: 1, Timestamp: base + 5000})},
 				{series: floats("prometheus-1", prompb.Sample{Value: 1, Timestamp: base + 15000})},
 			},
@@ -853,7 +854,7 @@ func TestWriterHADedupFailedWrites(t *testing.T) {
 			writes: []failedWrite{
 				{series: floats("prometheus-0", prompb.Sample{Value: 1, Timestamp: base})},
 				{series: floats("prometheus-0", prompb.Sample{Value: 1, Timestamp: base + 15000})},
-				{series: malformedHistogram("prometheus-0", base+45000)},
+				{series: malformedHistogram("prometheus-0", base+45000), err: true},
 				{series: floats("prometheus-1", prompb.Sample{Value: 1, Timestamp: base + 50000})},
 			},
 			expected: []int64{base, base + 15000, base + 50000},
@@ -863,7 +864,7 @@ func TestWriterHADedupFailedWrites(t *testing.T) {
 			writes: []failedWrite{
 				{series: floats("prometheus-0", prompb.Sample{Value: 1, Timestamp: base})},
 				{series: floats("prometheus-0", prompb.Sample{Value: 1, Timestamp: base + 15000})},
-				{series: malformedHistogram("prometheus-0", base+90000)},
+				{series: malformedHistogram("prometheus-0", base+90000), err: true},
 				{series: floats("prometheus-1", prompb.Sample{Value: 1, Timestamp: base + 50000})},
 			},
 			expected: []int64{base, base + 15000, base + 50000},
